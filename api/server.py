@@ -25,7 +25,8 @@ sys.path.insert(0, str(project_root))
 
 # Import agent runner and monitor
 # 注意：agent.main_agent 导入时会初始化 main_agent，这可能需要几秒钟
-from agent.main_agent import run_deep_agent
+# [MOD-PERSIST 2026-12-03] 额外导入 close_checkpointer，用于服务关闭时释放 SQLite 连接
+from agent.main_agent import run_deep_agent, close_checkpointer
 from api.monitor import manager
 
 app = FastAPI(title="DeepAgents API")
@@ -76,6 +77,14 @@ async def startup_event():
     loop = asyncio.get_running_loop()
     manager.set_loop(loop)
     print(f"[Server] WebSocket Manager bound to loop: {id(loop)}")
+
+
+# [MOD-PERSIST 2026-12-03] 服务退出时关闭 SQLite 连接
+# 原因：aiosqlite 的工作线程是非 daemon 的，不关闭会导致 Ctrl+C 后进程无法退出
+@app.on_event("shutdown")
+async def shutdown_event():
+    await close_checkpointer()
+    print("[Server] SQLite checkpointer connection closed")
 
 
 @app.post("/api/task")

@@ -1,8 +1,15 @@
 from agent.subagents.knowledge_base_agent import knowledge_base_agent
 from agent.subagents.database_query_agent import database_query_agent
 from agent.subagents.network_search_agent import network_search_agent
-from langgraph.checkpoint.sqlite import SqliteSaver
-import sqlite3
+# from langgraph.checkpoint.sqlite import SqliteSaver
+# import sqlite3
+# [MOD-PERSIST 2026-12-03] 改用异步 SQLite checkpointer，恢复跨服务重启的对话上下文
+import aiosqlite
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+# [MOD-PERSIST 2026-12-03] 内存版 checkpointer 已停用（保留注释便于回退）
+# from langgraph.checkpoint.memory import InMemorySaver
+
+
 
 # main_agent tool导入
 from tools.markdown_tools import generate_markdown
@@ -28,20 +35,61 @@ from langchain_core.messages import AIMessage
 # 服务重启后对话历史不丢失，支持多轮对话上下文
 checkpoint_db_path = Path(__file__).parents[1] / "data" / "checkpoints.db"
 checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
-_conn = sqlite3.connect(str(checkpoint_db_path), check_same_thread=False)
-checkpointer = SqliteSaver(_conn)
+## _conn = sqlite3.connect(str(checkpoint_db_path), check_same_thread=False)
+## checkpointer = SqliteSaver(_conn)
+# [MOD-PERSIST 2026-12-03] 不在模块顶层创建连接/Agent，原因：
+#   1. AsyncSqliteSaver.__init__ 会调用 asyncio.get_running_loop()，必须在事件循环内实例化；
+#   2. aiosqlite 的工作线程是非 daemon 的，连接必须显式关闭，否则进程退出会挂住。
+#   改为下方 _get_agent() 在首次请求时懒加载创建。
+# _conn = aiosqlite.connect(str(checkpoint_db_path))
+# checkpointer = AsyncSqliteSaver(_conn)
+# 内存版 checkpoint（服务重启后对话历史不保留）
+# checkpointer = InMemorySaver()
 
-main_agent = create_deep_agent(
-   model = model,
-   system_prompt=main_agent_content['system_prompt'],
-   tools= [generate_markdown,convert_md_to_pdf,read_file_content],
-   checkpointer=checkpointer,
-   subagents=[
-       database_query_agent,
-       network_search_agent,
-       knowledge_base_agent
-   ]
-)
+
+
+# [MOD-PERSIST 2026-12-03] 由模块级 main_agent 改为工厂函数：checkpointer 需在事件循环内注入
+def _create_agent(checkpointer):
+    """创建主智能体（checkpointer 由调用方提供，必须已就绪）。"""
+    return create_deep_agent(
+        model=model,
+        system_prompt=main_agent_content['system_prompt'],
+        tools=[generate_markdown, convert_md_to_pdf, read_file_content],
+        checkpointer=checkpointer,
+        subagents=[
+            database_query_agent,
+            network_search_agent,
+            knowledge_base_agent
+        ]
+    )
+
+
+# [MOD-PERSIST 2026-12-03] 懒加载单例：首次请求时在事件循环内创建 AsyncSqliteSaver
+_agent = None
+_agent_conn = None
+_agent_lock = asyncio.Lock()
+
+
+async def _get_agent():
+    """获取（首次调用时创建）带 SQLite 持久化的主智能体。"""
+    global _agent, _agent_conn
+    if _agent is None:
+        async with _agent_lock:
+            if _agent is None:
+                # 表结构由 AsyncSqliteSaver 首次读写时自动 setup，无需手动建表
+                _agent_conn = await aiosqlite.connect(str(checkpoint_db_path))
+                _agent = _create_agent(AsyncSqliteSaver(_agent_conn))
+    return _agent
+
+
+async def close_checkpointer():
+    """[MOD-PERSIST 2026-12-03] 服务退出时关闭 SQLite 连接，避免 aiosqlite 非 daemon 线程挂住进程。"""
+    global _agent, _agent_conn
+    if _agent_conn is not None:
+        await _agent_conn.close()
+        _agent_conn = None
+        _agent = None
+
 
 # 执行
 """
@@ -126,8 +174,10 @@ async def run_deep_agent(task_query,session_id):
     """
     # 反馈结果
     try:
+        # [MOD-PERSIST 2026-12-03] 首次调用时创建持久化 Agent，后续复用同一实例
+        agent = await _get_agent()
         # 执行
-        async for chunk in main_agent.astream({
+        async for chunk in agent.astream({
             "messages":[
                 {
                     "role":"user","content":task_query+path_instruction
