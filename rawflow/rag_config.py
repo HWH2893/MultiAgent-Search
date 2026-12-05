@@ -18,3 +18,13 @@ def _load_ragflow_env() -> Tuple[Optional[str], Optional[str]]:
     api_key = os.getenv("RAGFLOW_API_KEY")
     base_url = os.getenv("RAGFLOW_API_URL")
     return api_key, base_url
+
+
+# [MOD-CLEAN 2026-12-05] 判断 RAGFlow 是否已配置真实地址与密钥（模板占位值视为未配置）
+def is_ragflow_configured() -> bool:
+    api_key, base_url = _load_ragflow_env()
+    if not api_key or not base_url:
+        return False
+    if "your-" in base_url or "your-" in api_key:
+        return False
+    return True

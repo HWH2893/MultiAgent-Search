@@ -7,9 +7,16 @@ from ragflow_sdk import RAGFlow #链接rag服务的客户端
 from api.monitor import monitor
 from rawflow.rag_config import _load_ragflow_env
 
-# 创建一个ragflow的客户端
-api_key , base_url =_load_ragflow_env()
-ragflow_client = RAGFlow(api_key=api_key,base_url=base_url)
+# [MOD-CLEAN 2026-12-05] 延迟创建 RAGFlow 客户端，未配置时不在模块导入阶段初始化
+ragflow_client = None
+
+
+def _get_ragflow_client():
+    global ragflow_client
+    if ragflow_client is None:
+        api_key, base_url = _load_ragflow_env()
+        ragflow_client = RAGFlow(api_key=api_key, base_url=base_url)
+    return ragflow_client
 
 
 
@@ -32,7 +39,7 @@ def get_assistant_list() -> str:
     # 1. 创建ragflow客户端
     try:
         # 2. ragflow客户端查询所有的聊天助手 page: int = 1, page_size: int = 30
-        chat_list = ragflow_client.list_chats()
+        chat_list = _get_ragflow_client().list_chats()
         if not chat_list:
             return "没有任何可用助手"
         # 3. 查询聊天助手的知识库信息
@@ -68,7 +75,7 @@ def create_ask_delete(chat_name,question)->str:
     # 1. 创建ragflow客户端
     # 2. 查询对应name的chat
     try:
-        chats = ragflow_client.list_chats(name=chat_name)
+        chats = _get_ragflow_client().list_chats(name=chat_name)
         use_chat = chats[0] #选中我们要使用的助手
         # 3. chat上创建一个会话
         session = use_chat.create_session(name="temp_session_ask")

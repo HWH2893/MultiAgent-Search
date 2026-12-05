@@ -171,7 +171,7 @@ WebSocket 实时进度：`ws://localhost:8000/ws/{返回的 thread_id}`
 | **文件操作安全** | `utils/path_utils.py` — 12 种路径场景防护 |
 | **RAG 知识库对接** | `tools/ragflow_tools.py` — RAGFlow SDK 实战 |
 | **NL2SQL 自然语言查库** | `tools/db_tools.py` — Agent 自动写 SQL 执行 |
-| **对话持久化** | `agent/main_agent.py` — SqliteSaver checkpointer |
+| **对话持久化** | `agent/main_agent.py` — AsyncSqliteSaver checkpointer（跨重启恢复） |
 
 ---
 
@@ -194,7 +194,7 @@ MultiAgent-Search/
 │   ├── context.py                  # ContextVar 协程隔离
 │   ├── monitor.py                  # WebSocket 连接池 + 埋点监控
 │   └── static/
-│       └── index.html              # 前端调试页面
+│       └── index.html              # 前端调试页面（会话恢复 / 历史导入）
 │
 ├── tools/                          # 🔧 工具函数（8 个 @tool）
 │   ├── tavily_tool.py              # 网络搜索（含超时重试）
@@ -213,7 +213,7 @@ MultiAgent-Search/
 │   └── prompts.yml                 # 提示词配置
 │
 ├── data/
-│   └── checkpoints.db              # SQLite 对话持久化
+│   └── checkpoints.db              # SQLite 对话持久化（AsyncSqliteSaver）
 │
 ├── requirements.txt                # 依赖清单（版本锁定）
 ├── .env.example                    # 环境变量模板
@@ -268,7 +268,7 @@ MultiAgent-Search/
 | 层级 | 技术 | 说明 |
 |------|------|------|
 | Agent 框架 | deepagents (LangChain 官方) | 多智能体编排 |
-| 图编排 | LangGraph + SqliteSaver | 状态图 + 对话持久化 |
+| 图编排 | LangGraph + AsyncSqliteSaver | 状态图 + 对话持久化 |
 | LLM 接入 | LangChain + OpenAI 兼容协议 | 一套代码适配多种模型 |
 | Web 框架 | FastAPI + Uvicorn | 异步 HTTP + 原生 WebSocket |
 | 搜索引擎 | Tavily API | AI 专用搜索，免费额度 |

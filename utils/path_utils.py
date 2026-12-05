@@ -3,11 +3,7 @@ from pathlib import Path
 from typing import Optional
 
 
-def resolve_path(filename: str, session_dir: Optional[str] = None) -> str:
-    import os
-from pathlib import Path
-from typing import Optional
-
+# [MOD-CLEAN 2026-12-05] 删除原版遗留的重复/残缺 resolve_path 定义
 def resolve_path(filename: str, session_dir: Optional[str] = None) -> str:
     """
     统一的文件路径解析工具方法。

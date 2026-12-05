@@ -185,6 +185,10 @@
 <div class="input-bar">
   <input id="queryInput" type="text" placeholder="输入分析问题，例如：帮我分析最近电商行业的热门品类趋势" />
   <button class="btn btn-primary" id="sendBtn" onclick="sendTask()">▶ 发送新任务</button>
+  <!-- [MOD-RESUME 2026-12-05] 新增：向当前选中的会话继续提问 -->
+  <button class="btn btn-ghost" id="continueBtn" onclick="continueTask()">↩ 继续当前会话</button>
+  <!-- [MOD-RESUME 2026-12-05] 新增：从数据库导入已持久化的历史会话 -->
+  <button class="btn btn-ghost" id="importBtn" onclick="importHistorySessions()">⤓ 导入历史</button>
   <button class="btn btn-ghost" onclick="closeAllSessions()">清除全部</button>
 </div>
 
@@ -205,7 +209,9 @@
 
 <script>
 // ── 会话管理 ──
-const sessions = {};    // { threadId: { id, query, logs[], ws, dir, status, element } }
+// [MOD-RESUME 2026-12-05] 新增 localStorage 持久化，用于刷新/重启后恢复会话列表
+const STORAGE_KEY = 'mas_sessions_v1';
+const sessions = {};    // { threadId: { id, query, logs[], ws, dir, status, historyLoaded, restored, el } }
 let activeSessionId = null;
 let fileRefreshTimer = null;
 
@@ -218,23 +224,16 @@ const tagMap = {
   tool_start:      { dot:'t', tag:'t', text:'工具' },
   task_result:     { dot:'r', tag:'r', text:'完成' },
   error:           { dot:'e', tag:'e', text:'错误' },
+  // [MOD-RESUME 2026-12-05] 历史消息的两类事件
+  history_user:    { dot:'a', tag:'a', text:'提问' },
+  history_ai:      { dot:'r', tag:'r', text:'历史回复' },
 };
 
-function createSession(threadId, query) {
-  const session = {
-    id: threadId,
-    query,
-    logs: [],
-    ws: null,
-    dir: null,
-    status: 'running', // running | done | error
-    el: null,
-  };
-  sessions[threadId] = session;
-
-  // 连 WebSocket
+// [MOD-RESUME 2026-12-05] 把 WebSocket 连接抽成独立函数，供新建会话和续聊复用
+function connectSessionWS(session) {
+  if (session.ws && (session.ws.readyState === WebSocket.OPEN || session.ws.readyState === WebSocket.CONNECTING)) return;
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const url = `${proto}//${location.host}/ws/${threadId}`;
+  const url = `${proto}//${location.host}/ws/${session.id}`;
   const ws = new WebSocket(url);
   ws.onopen = () => { updateWSStatus(); };
   ws.onmessage = (e) => {
@@ -248,25 +247,167 @@ function createSession(threadId, query) {
         session.dir = d.data.path;
         scheduleFileRefresh();
       }
-      if (d.event === 'task_result') { session.status = 'done'; scheduleFileRefresh(); }
-      if (d.event === 'error') { session.status = 'error'; }
+      if (d.event === 'task_result') { session.status = 'done'; scheduleFileRefresh(); saveSessions(); }
+      if (d.event === 'error') { session.status = 'error'; saveSessions(); }
 
       renderTabs();
-      if (activeSessionId === threadId) renderLog(session);
+      updateContinueBtn();
+      if (activeSessionId === session.id) renderLog(session);
     } catch (_) {}
   };
   ws.onclose = () => {
     if (session.status === 'running') session.status = 'done';
     updateWSStatus();
     renderTabs();
+    updateContinueBtn();
   };
-  ws.onerror = () => { session.status = 'error'; updateWSStatus(); renderTabs(); };
+  ws.onerror = () => { session.status = 'error'; updateWSStatus(); renderTabs(); updateContinueBtn(); };
   session.ws = ws;
+}
+
+function createSession(threadId, query) {
+  const session = {
+    id: threadId,
+    query,
+    logs: [],
+    ws: null,
+    dir: null,
+    status: 'running', // running | done | error
+    historyLoaded: true,
+    restored: false,
+    el: null,
+  };
+  sessions[threadId] = session;
+
+  // 连 WebSocket
+  connectSessionWS(session);
 
   // 切换到此会话
   switchSession(threadId);
   renderTabs();
   scheduleFileRefresh();
+  saveSessions();
+}
+
+// [MOD-RESUME 2026-12-05] 会话列表写入 localStorage（只存标识和状态，不存日志）
+function saveSessions() {
+  try {
+    const list = Object.values(sessions).map(s => ({
+      id: s.id, query: s.query, status: s.status, updatedAt: Date.now()
+    }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(list.slice(0, 20)));
+    localStorage.setItem(STORAGE_KEY + '.active', activeSessionId || '');
+  } catch (_) {}
+}
+
+// [MOD-RESUME 2026-12-05] 页面加载时恢复上次的会话标签
+function restoreSessions() {
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); } catch (_) { saved = []; }
+  if (!Array.isArray(saved) || saved.length === 0) return;
+
+  saved.forEach(item => {
+    if (!item || !item.id || sessions[item.id]) return;
+    sessions[item.id] = {
+      id: item.id,
+      query: item.query || '(历史会话)',
+      logs: [],
+      ws: null,
+      dir: null,
+      // 页面重新加载后任务已不在当前进程内，统一按已结束展示
+      status: item.status === 'error' ? 'error' : 'done',
+      historyLoaded: false,
+      historyLoading: false,
+      restored: true,
+      el: null,
+    };
+  });
+
+  const ids = Object.keys(sessions);
+  if (ids.length === 0) return;
+  const savedActive = localStorage.getItem(STORAGE_KEY + '.active');
+  const active = (savedActive && sessions[savedActive]) ? savedActive : ids[ids.length - 1];
+  renderTabs();
+  switchSession(active);
+}
+
+// [MOD-RESUME 2026-12-05] 从后端 checkpoint 拉取历史消息并渲染
+async function loadHistory(session) {
+  if (session.historyLoaded || session.historyLoading) return;
+  session.historyLoading = true;
+  renderLog(session);
+  try {
+    const res = await fetch(`/api/history/${encodeURIComponent(session.id)}`);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const d = await res.json();
+    const history = (d.messages || []).map(m => ({
+      event: m.role === 'user' ? 'history_user' : 'history_ai',
+      message: m.role === 'user' ? m.content : '历史回复',
+      data: m.role === 'assistant' ? { result: m.content } : {},
+      timestamp: null,
+    }));
+    // 历史放在实时日志前面
+    session.logs = [...history, ...session.logs];
+    // [MOD-RESUME 2026-12-05] 导入的会话用首条提问作为标签标题
+    if (session.query === '(历史会话)') {
+      const firstUser = history.find(h => h.event === 'history_user');
+      if (firstUser) session.query = firstUser.message.substring(0, 30);
+    }
+    // [MOD-RUNNING 2026-12-05] 后端仍在执行时标记运行中并重连 WebSocket
+    if (d.running) {
+      session.status = 'running';
+      connectSessionWS(session);
+    }
+  } catch (_) {
+    // [MOD-RESUME 2026-12-05] 记录历史加载失败，避免与“没有历史”混淆
+    session.historyError = true;
+  }
+  session.historyLoaded = true;
+  session.historyLoading = false;
+  if (activeSessionId === session.id) renderLog(session);
+  renderTabs();
+  updateContinueBtn();
+  saveSessions();
+}
+
+// [MOD-RESUME 2026-12-05] 从后端导入已持久化但本地未记录的会话
+async function importHistorySessions() {
+  const btn = $('#importBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/api/threads');
+    if (!res.ok) throw new Error('接口不可用（HTTP ' + res.status + '），请重启后端');
+    const d = await res.json();
+    const items = Array.isArray(d.threads) ? d.threads : [];
+    let added = 0;
+    items.forEach(item => {
+      // [MOD-RUNNING 2026-12-05] 兼容 {thread_id, running} 结构
+      const id = typeof item === 'string' ? item : (item && item.thread_id);
+      const running = !!(item && typeof item === 'object' && item.running);
+      if (!id || sessions[id]) return;
+      sessions[id] = {
+        id,
+        query: '(历史会话)',
+        logs: [],
+        ws: null,
+        dir: null,
+        status: running ? 'running' : 'done',
+        historyLoaded: false,
+        historyLoading: false,
+        restored: true,
+        el: null,
+      };
+      added++;
+    });
+    renderTabs();
+    saveSessions();
+    if (added === 0) alert('没有可导入的历史会话');
+    else if (!activeSessionId) switchSession(Object.keys(sessions)[0]);
+  } catch (err) {
+    alert('导入失败: ' + err.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function switchSession(threadId) {
@@ -276,12 +417,15 @@ function switchSession(threadId) {
     sessions[activeSessionId]._scrollTop = area.scrollTop;
   }
   activeSessionId = threadId;
+  saveSessions();
   const s = sessions[threadId];
-  if (!s) { renderLog(null); return; }
+  if (!s) { renderLog(null); updateContinueBtn(); return; }
   renderLog(s);
   // 恢复滚动位置
   $('#logArea').scrollTop = s._scrollTop || 0;
   renderTabs();
+  updateContinueBtn();
+  if (s.restored && !s.historyLoaded) loadHistory(s);
   refreshFiles();
 }
 
@@ -302,6 +446,8 @@ function closeSession(threadId) {
   }
   renderTabs();
   updateWSStatus();
+  updateContinueBtn();
+  saveSessions();
 }
 
 function closeAllSessions() {
@@ -310,9 +456,15 @@ function closeAllSessions() {
   });
   Object.keys(sessions).forEach(id => delete sessions[id]);
   activeSessionId = null;
+  // [MOD-RESUME 2026-12-05] 清除全部时同步清空本地存储
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(STORAGE_KEY + '.active');
+  } catch (_) {}
   renderLog(null);
   renderTabs();
   updateWSStatus();
+  updateContinueBtn();
 }
 
 // ── 标签栏渲染 ──
@@ -337,7 +489,15 @@ function renderTabs() {
 function renderLog(session) {
   const area = $('#logArea');
   if (!session || session.logs.length === 0) {
-    area.innerHTML = `<div class="empty-state"><div class="icon">📋</div><div>${session ? '等待 Agent 响应...' : '发送一个任务开始调试'}</div></div>`;
+    // [MOD-RESUME 2026-12-05] 区分“加载历史中 / 无历史 / 等待响应”三种空状态
+    let text = '发送一个任务开始调试';
+    if (session) {
+      if (session.historyLoading) text = '正在加载历史会话...';
+      else if (session.historyError) text = '历史加载失败，请检查后端是否已重启';
+      else if (session.restored) text = '该会话暂无历史消息';
+      else text = '等待 Agent 响应...';
+    }
+    area.innerHTML = `<div class="empty-state"><div class="icon">📋</div><div>${text}</div></div>`;
     return;
   }
   area.innerHTML = session.logs.map(l => {
@@ -362,23 +522,65 @@ async function sendTask() {
   const input = $('#queryInput');
   const query = input.value.trim();
   if (!query) return;
+  await submitTask(query, null, $('#sendBtn'));
+  input.value = '';
+  input.focus();
+}
 
-  const btn = $('#sendBtn');
-  btn.disabled = true; btn.textContent = '发送中...';
+// [MOD-RESUME 2026-12-05] 向当前会话继续提问（复用同一个 thread_id）
+async function continueTask() {
+  const s = activeSessionId ? sessions[activeSessionId] : null;
+  if (!s) { alert('请先选择一个会话标签'); return; }
+  if (s.status === 'running') { alert('当前会话仍在执行，请稍候'); return; }
+  const input = $('#queryInput');
+  const query = input.value.trim();
+  if (!query) { input.focus(); return; }
+  await submitTask(query, s.id, $('#continueBtn'));
+  input.value = '';
+  input.focus();
+}
+
+// [MOD-RESUME 2026-12-05] 统一提交入口：threadId 为空则新建会话，否则续聊
+async function submitTask(query, threadId, btn) {
+  const sendBtn = $('#sendBtn');
+  const continueBtn = $('#continueBtn');
+  const oldLabel = btn ? btn.textContent : '';
+  sendBtn.disabled = true;
+  if (continueBtn) continueBtn.disabled = true;
+  if (btn) { btn.disabled = true; btn.textContent = '发送中...'; }
 
   try {
+    const payload = { query };
+    if (threadId) payload.thread_id = threadId;
     const res = await fetch('/api/task', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json();
-    createSession(data.thread_id, query);
+    // [MOD-RUNNING 2026-12-05] 后端拒绝重复提交时给出明确提示
+    if (!res.ok) {
+      alert('提交失败: ' + (data.detail || ('HTTP ' + res.status)));
+      return;
+    }
+    if (threadId && sessions[threadId]) {
+      const s = sessions[threadId];
+      s.status = 'running';
+      s.logs.push({ event: 'history_user', message: query, data: {}, timestamp: new Date().toISOString() });
+      connectSessionWS(s);
+      renderTabs();
+      renderLog(s);
+      updateContinueBtn();
+      saveSessions();
+    } else {
+      createSession(data.thread_id, query);
+    }
   } catch (err) {
     alert('请求失败: ' + err.message);
   } finally {
-    btn.disabled = false; btn.textContent = '▶ 发送新任务';
-    input.value = '';
-    input.focus();
+    sendBtn.disabled = false;
+    sendBtn.textContent = '▶ 发送新任务';
+    if (btn) btn.textContent = oldLabel;
+    updateContinueBtn();
   }
 }
 
@@ -390,6 +592,17 @@ function updateWSStatus() {
   const txt = $('#wsStatus');
   dot.className = 'ws-dot' + (hasActive ? '' : ' off');
   txt.textContent = ids.length === 0 ? '就绪' : `${ids.length} 个会话${hasActive ? ' · 已连接' : ''}`;
+}
+
+// [MOD-RESUME 2026-12-05] 无选中会话或会话运行中时禁用“继续当前会话”
+function updateContinueBtn() {
+  const btn = $('#continueBtn');
+  if (!btn) return;
+  const s = activeSessionId ? sessions[activeSessionId] : null;
+  const disabled = !s || s.status === 'running';
+  btn.disabled = disabled;
+  btn.style.opacity = disabled ? '.4' : '1';
+  btn.style.cursor = disabled ? 'not-allowed' : 'pointer';
 }
 
 // ── 文件浏览 ──
@@ -447,7 +660,8 @@ async function refreshFiles() {
 // ── 工具函数 ──
 function escapeHtml(s) { if (!s) return ''; return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function escapeAttr(s) { if (!s) return ''; return s.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
-function fmtTime(iso) { try { return new Date(iso).toLocaleTimeString('zh-CN',{hour12:false}); } catch(_) { return ''; } }
+// [MOD-RESUME 2026-12-05] 历史消息没有时间戳，空值直接返回空串
+function fmtTime(iso) { if (!iso) return ''; try { return new Date(iso).toLocaleTimeString('zh-CN',{hour12:false}); } catch(_) { return ''; } }
 function fmtSize(b) {
   if (!b) return '0 B';
   const u = ['B','KB','MB','GB']; let i = 0;
@@ -463,7 +677,10 @@ $('#queryInput').addEventListener('keydown', e => {
 });
 
 // ── 初始 ──
+// [MOD-RESUME 2026-12-05] 先从 localStorage 恢复会话标签，再刷新连接状态和文件列表
+restoreSessions();
 updateWSStatus();
+updateContinueBtn();
 refreshFiles();
 </script>
 </body>

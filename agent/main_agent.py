@@ -21,6 +21,10 @@ from deepagents import create_deep_agent
 from agent.llm import model
 from agent.prompts import main_agent_content
 
+# [MOD-CLEAN 2026-12-05] 用于按配置决定是否挂载知识库/数据库子智能体
+from rawflow.rag_config import is_ragflow_configured
+from tools.db_tools import is_db_configured
+
 from api.monitor import monitor
 import asyncio
 import uuid
@@ -51,16 +55,19 @@ checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
 # [MOD-PERSIST 2026-12-03] 由模块级 main_agent 改为工厂函数：checkpointer 需在事件循环内注入
 def _create_agent(checkpointer):
     """创建主智能体（checkpointer 由调用方提供，必须已就绪）。"""
+    # [MOD-CLEAN 2026-12-05] 只挂载已配置的子智能体，避免占位地址导致无效调用与超时
+    # （RAGFlow 客户端也已改为 tools/ragflow_tools.py 中的懒加载）
+    subagents = [network_search_agent]
+    if is_db_configured():
+        subagents.insert(0, database_query_agent)
+    if is_ragflow_configured():
+        subagents.append(knowledge_base_agent)
     return create_deep_agent(
         model=model,
         system_prompt=main_agent_content['system_prompt'],
         tools=[generate_markdown, convert_md_to_pdf, read_file_content],
         checkpointer=checkpointer,
-        subagents=[
-            database_query_agent,
-            network_search_agent,
-            knowledge_base_agent
-        ]
+        subagents=subagents,
     )
 
 
@@ -68,6 +75,9 @@ def _create_agent(checkpointer):
 _agent = None
 _agent_conn = None
 _agent_lock = asyncio.Lock()
+
+# [MOD-RUNNING 2026-12-05] 正在执行的 thread_id 集合，供接口查询并防止同一会话重复提交
+RUNNING_THREADS = set()
 
 
 async def _get_agent():
@@ -89,6 +99,83 @@ async def close_checkpointer():
         await _agent_conn.close()
         _agent_conn = None
         _agent = None
+
+
+# [MOD-RESUME 2026-12-05] 读取指定线程的历史消息，供前端刷新/重启后恢复会话
+async def get_thread_history(thread_id):
+    """返回 [{"role": "user"|"assistant", "content": str}, ...]。"""
+    agent = await _get_agent()
+    state = await agent.aget_state({"configurable": {"thread_id": thread_id}})
+    messages = (state.values or {}).get("messages", []) if state else []
+
+    def _to_text(content):
+        # 部分模型把内容返回为分段列表，这里统一拼成纯文本
+        if isinstance(content, list):
+            content = "".join(
+                part.get("text", "") if isinstance(part, dict) else str(part)
+                for part in content
+            )
+        return content if isinstance(content, str) else str(content or "")
+
+    # [MOD-RESULT 2026-12-05] 按“轮次”整理，某轮没有最终回复时用 task 子智能体输出兜底，
+    # 保证刷新后看到的历史与实时页面的兜底结果一致
+    turns = []
+    current = None
+    for msg in messages:
+        role = getattr(msg, "type", "")
+        if role == "human":
+            content = _to_text(getattr(msg, "content", ""))
+            # 去掉后端拼接进用户消息的【工作环境指令】，只保留原始提问
+            content = content.split("【工作环境指令】")[0].strip()
+            if not content:
+                continue
+            current = {"user": content, "assistants": [], "task_outputs": []}
+            turns.append(current)
+            continue
+
+        if current is None:
+            continue
+
+        if role == "ai":
+            # 跳过带工具调用的中间推理，只保留最终回复
+            if getattr(msg, "tool_calls", None):
+                continue
+            content = _to_text(getattr(msg, "content", "")).strip()
+            if content:
+                current["assistants"].append(content)
+        elif role == "tool" and getattr(msg, "name", "") == "task":
+            content = _to_text(getattr(msg, "content", "")).strip()
+            if content:
+                current["task_outputs"].append(content)
+
+    history = []
+    for turn in turns:
+        history.append({"role": "user", "content": turn["user"]})
+        if turn["assistants"]:
+            for content in turn["assistants"]:
+                history.append({"role": "assistant", "content": content})
+        elif turn["task_outputs"]:
+            # [MOD-RESULT 2026-12-05] 取该轮最长的一份子智能体报告作为兜底答案
+            history.append({"role": "assistant", "content": max(turn["task_outputs"], key=len)})
+    return history
+
+
+# [MOD-RESUME 2026-12-05] 列出数据库中已持久化的会话线程，供前端“导入历史会话”使用
+async def list_threads():
+    """返回按最近写入排序的 thread_id 列表。"""
+    await _get_agent()
+    try:
+        async with _agent_conn.execute(
+            "SELECT thread_id FROM checkpoints GROUP BY thread_id ORDER BY MAX(rowid) DESC"
+        ) as cur:
+            rows = await cur.fetchall()
+    except Exception:
+        return []
+    # [MOD-RUNNING 2026-12-05] 同时返回运行状态，供前端恢复时判断
+    return [
+        {"thread_id": row[0], "running": row[0] in RUNNING_THREADS}
+        for row in rows if row and row[0]
+    ]
 
 
 # 执行
@@ -173,6 +260,10 @@ async def run_deep_agent(task_query,session_id):
     4. 若存在上传文件，请先分析内容
     """
     # 反馈结果
+    # [MOD-RESULT 2026-12-05] 最终结果兜底：记录模型带工具调用的文字和子智能体输出
+    reported = False
+    fallback_ai_content = None
+    fallback_task_output = None
     try:
         # [MOD-PERSIST 2026-12-03] 首次调用时创建持久化 Agent，后续复用同一实例
         agent = await _get_agent()
@@ -192,6 +283,9 @@ async def run_deep_agent(task_query,session_id):
                     last_msg = messages[-1]
                     if node_name == 'model':
                         if last_msg.tool_calls:
+                            # [MOD-RESULT 2026-12-05] 记录“文字+工具调用”的消息，作为兜底
+                            if last_msg.content:
+                                fallback_ai_content = last_msg.content
                             # 工具和子智能体
                             for tool_call in last_msg.tool_calls:
                                 """
@@ -210,6 +304,24 @@ async def run_deep_agent(task_query,session_id):
                             # 最终结果
                             print(f"主智能体执行结果，最终结果：{last_msg.content[:100]}")
                             monitor.report_task_result(last_msg.content)
+                            reported = True
+                    elif node_name == 'tools':
+                        # [MOD-RESULT 2026-12-05] 收集子智能体返回内容，取最长的一份作为兜底
+                        for msg in messages:
+                            if getattr(msg, "type", "") == "tool" and getattr(msg, "name", "") == "task":
+                                content = getattr(msg, "content", "")
+                                if isinstance(content, str) and content.strip():
+                                    if fallback_task_output is None or len(content) > len(fallback_task_output):
+                                        fallback_task_output = content
+
+        # [MOD-RESULT 2026-12-05] 流结束仍没有最终回复时兜底，避免页面一直没有结果
+        if not reported:
+            fallback = fallback_task_output or fallback_ai_content
+            if fallback:
+                print(f"主智能体执行结果，最终结果(兜底)：{fallback[:100]}")
+                monitor.report_task_result(fallback)
+            else:
+                monitor.report_task_result("（本轮模型未返回内容，请重试。）")
 
     except Exception as e :
         # 报错推送错误信息给前端

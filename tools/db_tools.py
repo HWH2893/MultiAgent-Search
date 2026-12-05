@@ -33,6 +33,12 @@ def get_db_config():
 
     return config
 
+
+# [MOD-CLEAN 2026-12-05] 判断 MySQL 是否已配置真实值（模板占位值视为未配置）
+def is_db_configured() -> bool:
+    values = [os.getenv(k, "") for k in ("MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_DATABASE")]
+    return all(v and not v.startswith("your-") for v in values)
+
 @tool
 def list_sql_tables()->str:
     """

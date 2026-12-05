@@ -10,7 +10,7 @@ import uuid
 import asyncio
 import uvicorn
 from pathlib import Path
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Form
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Form, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles as FastAPIStaticFiles
@@ -26,7 +26,9 @@ sys.path.insert(0, str(project_root))
 # Import agent runner and monitor
 # 注意：agent.main_agent 导入时会初始化 main_agent，这可能需要几秒钟
 # [MOD-PERSIST 2026-12-03] 额外导入 close_checkpointer，用于服务关闭时释放 SQLite 连接
-from agent.main_agent import run_deep_agent, close_checkpointer
+# [MOD-RESUME 2026-12-05] 额外导入 get_thread_history / list_threads，用于前端恢复会话
+# [MOD-RUNNING 2026-12-05] 额外导入 RUNNING_THREADS，用于查询运行状态和防重复提交
+from agent.main_agent import run_deep_agent, close_checkpointer, get_thread_history, list_threads, RUNNING_THREADS
 from api.monitor import manager
 
 app = FastAPI(title="DeepAgents API")
@@ -87,14 +89,27 @@ async def shutdown_event():
     print("[Server] SQLite checkpointer connection closed")
 
 
+# [MOD-RUNNING 2026-12-05] 包装任务执行，任何情况下都清除运行标记
+async def _run_and_track(query: str, thread_id: str):
+    try:
+        await run_deep_agent(query, thread_id)
+    finally:
+        RUNNING_THREADS.discard(thread_id)
+
+
 @app.post("/api/task")
 async def run_task(request: TaskRequest):
     # 1. [ID 初始化]
     thread_id = request.thread_id or str(uuid.uuid4())
 
+    # [MOD-RUNNING 2026-12-05] 同一会话已有任务在执行时拒绝重复提交
+    if thread_id in RUNNING_THREADS:
+        raise HTTPException(status_code=409, detail="该会话正在执行中，请等待完成")
+
     # 2. [后台执行] 异步运行 Agent，不阻塞主线程
     # 注意：这里简单的使用 asyncio.create_task 触发，由 main_agent 内部负责实时推送
-    asyncio.create_task(run_deep_agent(request.query, thread_id))
+    RUNNING_THREADS.add(thread_id)
+    asyncio.create_task(_run_and_track(request.query, thread_id))
 
     # 3. [立即响应]
     return {"status": "started", "thread_id": thread_id}
@@ -224,6 +239,28 @@ async def list_files(path: str = None):
     files.sort(key=lambda x: x.get("mtime", 0), reverse=True)
     print(f"[DEBUG] 找到 {len(files)} 个文件")
     return {"files": files}
+
+
+# [MOD-RESUME 2026-12-05] 会话历史查询接口：前端刷新/重启后按 thread_id 恢复对话
+@app.get("/api/history/{thread_id}")
+async def get_history(thread_id: str):
+    try:
+        messages = await get_thread_history(thread_id)
+        # [MOD-RUNNING 2026-12-05] 返回运行状态，前端据此重连 WebSocket
+        return {"thread_id": thread_id, "messages": messages, "running": thread_id in RUNNING_THREADS}
+    except Exception as e:
+        print(f"[History] 读取会话历史失败: {e}")
+        return {"thread_id": thread_id, "messages": [], "error": str(e)}
+
+
+# [MOD-RESUME 2026-12-05] 历史会话列表：前端点击“导入历史”时拉取（list_threads 定义于 agent/main_agent.py）
+@app.get("/api/threads")
+async def get_threads():
+    try:
+        return {"threads": await list_threads()}
+    except Exception as e:
+        print(f"[History] 读取会话列表失败: {e}")
+        return {"threads": [], "error": str(e)}
 
 
 # 当浏览器请求 ws://localhost:8000/ws/thread_123 时：
